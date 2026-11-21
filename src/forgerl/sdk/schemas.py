@@ -10,6 +10,7 @@ import torch
 from forgerl.sdk.errors import ProtocolViolationError
 
 REWARD_OUTPUT_SCHEMA_VERSION = "1.0"
+GENERATION_BATCH_SCHEMA_VERSION = "1.0"
 TRAJECTORY_BATCH_SCHEMA_VERSION = "1.0"
 WEIGHT_SNAPSHOT_SCHEMA_VERSION = "1.0"
 RUNTIME_EVENT_SCHEMA_VERSION = "1.0"
@@ -156,6 +157,187 @@ class RewardOutput:
                 result.validate()
             except ProtocolViolationError as exc:
                 raise ProtocolViolationError(f"invalid result for {request_id!r}: {exc}") from exc
+
+
+def _validate_generation_request_id(request_id: str) -> None:
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise ProtocolViolationError("request_id must be a non-empty, non-blank string")
+
+
+def _validate_generation_token_ids(token_ids: tuple[int, ...], *, field: str) -> None:
+    if not isinstance(token_ids, tuple) or not token_ids:
+        raise ProtocolViolationError(f"{field} must be a non-empty tuple of token IDs")
+    for index, token_id in enumerate(token_ids):
+        if type(token_id) is not int or token_id < 0:
+            raise ProtocolViolationError(f"{field}[{index}] must be a non-negative integer")
+
+
+@dataclass(frozen=True)
+class GenerateRequest:
+    """One logical sample, with an unpadded prompt tokenized by the system.
+
+    Multiple samples of one prompt use distinct request IDs. Group membership
+    and reference answers stay with the runtime. No BOS insertion, truncation,
+    token conversion, or vocabulary-bound check is performed here.
+    Construction checks structure only; validate() explicitly scans token IDs
+    at an untrusted boundary or in diagnostics.
+    """
+
+    request_id: str
+    prompt_ids: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        self.validate_structure()
+
+    def validate_structure(self) -> None:
+        """Check identity and the token container without scanning its contents."""
+        _validate_generation_request_id(self.request_id)
+        if not isinstance(self.prompt_ids, tuple) or not self.prompt_ids:
+            raise ProtocolViolationError("prompt_ids must be a non-empty tuple of token IDs")
+
+    def validate(self) -> None:
+        """Explicitly validate structure and every token without repairing data."""
+        self.validate_structure()
+        _validate_generation_token_ids(self.prompt_ids, field="prompt_ids")
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    """A completed, unpadded response with one log probability per sampled token.
+
+    The first sampled EOS is included with its log probability. The initial
+    sampling contract uses temperature=1 without distribution modifications;
+    old_logprobs are natural logs under the generating policy, without gradients.
+    EOS identity and the generation length limit need request/model context and
+    are checked by the runtime, not by this record.
+    Construction checks structure and alignment without scanning token or
+    probability values. Call validate() when full content checks are needed.
+    """
+
+    request_id: str
+    response_ids: tuple[int, ...]
+    old_logprobs: tuple[float, ...]
+    finish_reason: Literal["eos", "length"]
+
+    def __post_init__(self) -> None:
+        self.validate_structure()
+
+    def validate_structure(self) -> None:
+        """Check scalar fields, containers, and alignment without token scans."""
+        _validate_generation_request_id(self.request_id)
+        if not isinstance(self.response_ids, tuple) or not self.response_ids:
+            raise ProtocolViolationError("response_ids must be a non-empty tuple of token IDs")
+        if not isinstance(self.old_logprobs, tuple):
+            raise ProtocolViolationError("old_logprobs must be a tuple")
+        if len(self.old_logprobs) != len(self.response_ids):
+            raise ProtocolViolationError("old_logprobs must have the same length as response_ids")
+        if not isinstance(self.finish_reason, str) or self.finish_reason not in ("eos", "length"):
+            raise ProtocolViolationError("finish_reason must be 'eos' or 'length'")
+
+    def validate(self) -> None:
+        """Explicitly scan token IDs and finite, non-positive log probabilities."""
+        self.validate_structure()
+        _validate_generation_token_ids(self.response_ids, field="response_ids")
+        for index, logprob in enumerate(self.old_logprobs):
+            if type(logprob) is not float or not math.isfinite(logprob) or logprob > 0.0:
+                raise ProtocolViolationError(
+                    f"old_logprobs[{index}] must be a finite, non-positive float"
+                )
+
+
+@dataclass(frozen=True)
+class GenerationFailure:
+    """One failed sample, with an explicit backend decision on retry eligibility.
+
+    A failure contains no usable response or fabricated probability. Retryable
+    does not promise a retry: the runtime owns the budget and version checks.
+    All fields are scalars, so construction already performs the full checks.
+    """
+
+    request_id: str
+    error_message: str
+    retryable: bool
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        _validate_generation_request_id(self.request_id)
+        if not isinstance(self.error_message, str) or not self.error_message.strip():
+            raise ProtocolViolationError("error_message must be a non-empty, non-blank string")
+        if type(self.retryable) is not bool:
+            raise ProtocolViolationError("retryable must be bool")
+
+
+@dataclass(frozen=True)
+class GenerationBatch:
+    """Report one generation attempt under a single actual policy version.
+
+    Results may be all successes, all failures, or mixed, but not empty. Each ID
+    occurs once across both tuples. Matching IDs to submitted requests and
+    verifying actual weight provenance are runtime/backend responsibilities.
+    This report alone is not certification that data is ready for training.
+    Construction checks batch structure, record types, and unique IDs in O(B)
+    without revalidating nested payloads. validate() explicitly checks contents.
+    """
+
+    policy_version: int
+    results: tuple[GenerationResult, ...]
+    failures: tuple[GenerationFailure, ...]
+    schema_version: str = GENERATION_BATCH_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        self.validate_structure()
+
+    def validate_structure(self) -> None:
+        """Check batch fields and unique IDs without scanning nested payloads."""
+        if (
+            not isinstance(self.schema_version, str)
+            or self.schema_version != GENERATION_BATCH_SCHEMA_VERSION
+        ):
+            raise ProtocolViolationError(
+                f"unsupported generation batch schema_version: {self.schema_version!r}"
+            )
+        if type(self.policy_version) is not int or self.policy_version < 0:
+            raise ProtocolViolationError("policy_version must be a non-negative integer")
+        if not isinstance(self.results, tuple):
+            raise ProtocolViolationError("results must be a tuple of GenerationResult records")
+        if not isinstance(self.failures, tuple):
+            raise ProtocolViolationError("failures must be a tuple of GenerationFailure records")
+        if not self.results and not self.failures:
+            raise ProtocolViolationError("generation batch must not be empty")
+
+        seen: set[str] = set()
+        for field, records, record_type in (
+            ("results", self.results, GenerationResult),
+            ("failures", self.failures, GenerationFailure),
+        ):
+            for index, record in enumerate(records):
+                location = f"{field}[{index}]"
+                if not isinstance(record, record_type):
+                    raise ProtocolViolationError(f"{location} must be a {record_type.__name__}")
+                try:
+                    _validate_generation_request_id(record.request_id)
+                except ProtocolViolationError as exc:
+                    raise ProtocolViolationError(f"{location}: {exc}") from exc
+                if record.request_id in seen:
+                    raise ProtocolViolationError(
+                        f"{location}: duplicate request_id {record.request_id!r}"
+                    )
+                seen.add(record.request_id)
+
+    def validate(self) -> None:
+        """Explicitly validate the batch and each nested success/failure record."""
+        self.validate_structure()
+        for field in ("results", "failures"):
+            records: tuple[GenerationResult | GenerationFailure, ...] = (
+                self.results if field == "results" else self.failures
+            )
+            for index, record in enumerate(records):
+                try:
+                    record.validate()
+                except ProtocolViolationError as exc:
+                    raise ProtocolViolationError(f"{field}[{index}]: {exc}") from exc
 
 
 @dataclass

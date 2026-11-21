@@ -26,7 +26,12 @@ from forgerl.sdk.plugins import (
     ValidatedPluginConfigs,
 )
 from forgerl.sdk.rewards import RewardPlugin
+from forgerl.sdk.rollout import GenerationConfig, RolloutBackend
 from forgerl.sdk.schemas import (
+    GenerateRequest,
+    GenerationBatch,
+    GenerationFailure,
+    GenerationResult,
     JsonPrimitive,
     JsonValue,
     RewardOutput,
@@ -46,6 +51,11 @@ __all__ = [
     "ConfigurationError",
     "ErrorEnvelope",
     "ForgeRLError",
+    "GenerateRequest",
+    "GenerationBatch",
+    "GenerationConfig",
+    "GenerationFailure",
+    "GenerationResult",
     "InvalidStateTransitionError",
     "JsonPrimitive",
     "JsonValue",
@@ -64,6 +74,7 @@ __all__ = [
     "RewardPlugin",
     "RewardResult",
     "RewardSample",
+    "RolloutBackend",
     "RuntimeEvent",
     "RuntimeEventType",
     "SDK_API_VERSION",
