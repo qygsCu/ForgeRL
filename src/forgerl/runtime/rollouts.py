@@ -11,7 +11,7 @@ from forgerl.sdk.errors import (
     ProtocolViolationError,
     WeightSyncError,
 )
-from forgerl.sdk.rollout import GenerationConfig, RolloutBackend
+from forgerl.sdk.rollout import RolloutBackend
 from forgerl.sdk.schemas import GenerateRequest, GenerationBatch, GenerationResult
 
 logger = logging.getLogger(__name__)
@@ -21,29 +21,28 @@ def generate_with_retries(
     backend: RolloutBackend,
     requests: Sequence[GenerateRequest],
     *,
-    config: GenerationConfig,
     expected_policy_version: int,
     max_attempts: int = 3,
 ) -> GenerationBatch:
     """Return all results in input order, or raise without partial delivery.
 
     The caller owns initialization and shutdown. Only explicit retryable
-    request failures are retried, with the original request, config, and weight
-    requirement. max_attempts counts the first attempt. All reports are checked
-    before accepting successes; only scalar/structural checks run here.
+    request failures are retried, with the original request and weight
+    requirement. Sampling settings come from the backend's user configuration
+    at initialization and must stay fixed across attempts. max_attempts counts
+    the first attempt. All reports are checked before accepting successes;
+    only scalar/structural checks run here.
 
     Calls do not overlap. There is no callback ingestion, durable deduplication,
     crash recovery, or wall-clock deadline for a blocked backend. Actual weight
     pinning is a backend obligation; checking its reported version is not proof
     of weight provenance. EOS identity checks require model context not owned
-    by this function. Generation length limits can be checked here.
+    by this function. The backend enforces its configured generation limits.
     """
     if type(max_attempts) is not int or max_attempts <= 0:
         raise ConfigurationError("max_attempts must be a positive integer")
     if type(expected_policy_version) is not int or expected_policy_version < 0:
         raise ProtocolViolationError("expected_policy_version must be a non-negative integer")
-    if not isinstance(config, GenerationConfig):
-        raise ConfigurationError("config must be a GenerationConfig")
     if not isinstance(requests, Sequence) or isinstance(requests, (str, bytes)) or not requests:
         raise ProtocolViolationError("requests must be a non-empty sequence of GenerateRequest")
 
@@ -66,7 +65,6 @@ def generate_with_retries(
         try:
             output = backend.generate(
                 pending_requests,
-                config=config,
                 expected_policy_version=expected_policy_version,
             )
         except (ForgeRLError, MemoryError):
@@ -96,15 +94,6 @@ def generate_with_retries(
             )
         for result in output.results:
             result.validate_structure()
-            length = len(result.response_ids)
-            if length > config.max_new_tokens or (
-                result.finish_reason == "length" and length != config.max_new_tokens
-            ):
-                raise ProtocolViolationError(
-                    f"request_id={result.request_id!r}: response length={length} "
-                    f"inconsistent with max_new_tokens={config.max_new_tokens} "
-                    f"and finish_reason={result.finish_reason!r}"
-                )
         for failure in output.failures:
             failure.validate()  # Only scalar fields; no token scans.
 

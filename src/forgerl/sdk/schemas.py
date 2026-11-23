@@ -209,7 +209,8 @@ class GenerationResult:
     sampling contract uses temperature=1 without distribution modifications;
     old_logprobs are natural logs under the generating policy, without gradients.
     EOS identity and the generation length limit need request/model context and
-    are checked by the runtime, not by this record.
+    are checked by the backend against its initialization configuration, not
+    by this record or the retry runtime.
     Construction checks structure and alignment without scanning token or
     probability values. Call validate() when full content checks are needed.
     """

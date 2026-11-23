@@ -4,16 +4,18 @@ from collections.abc import Sequence
 from typing import cast
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
+from forgerl.config.models import PluginSelection
 from forgerl.runtime.lifecycle import managed_plugin
+from forgerl.runtime.registry import PluginRegistry
 from forgerl.runtime.rollouts import generate_with_retries
+from forgerl.runtime.validation import validate_plugin_options
 from forgerl.sdk import (
     SDK_API_VERSION,
     ConfigurationError,
     GenerateRequest,
     GenerationBatch,
-    GenerationConfig,
     GenerationFailure,
     GenerationResult,
     PluginContext,
@@ -39,7 +41,7 @@ def failed(request_id: str, retryable: bool = True) -> GenerationFailure:
 class ScriptedRollout:
     def __init__(self, *outcomes: GenerationBatch | BaseException) -> None:
         self.outcomes = list(outcomes)
-        self.calls: list[tuple[tuple[GenerateRequest, ...], GenerationConfig, int]] = []
+        self.calls: list[tuple[tuple[GenerateRequest, ...], int]] = []
         self.events: list[str] = []
 
     def initialize(self, context: PluginContext) -> None:
@@ -52,11 +54,10 @@ class ScriptedRollout:
         self,
         requests: Sequence[GenerateRequest],
         *,
-        config: GenerationConfig,
         expected_policy_version: int,
     ) -> GenerationBatch:
         assert isinstance(requests, tuple)
-        self.calls.append((requests, config, expected_policy_version))
+        self.calls.append((requests, expected_policy_version))
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -64,7 +65,7 @@ class ScriptedRollout:
 
 
 def run(backend: RolloutBackend, requests=None, **kwargs) -> GenerationBatch:
-    options = dict(config=GenerationConfig(max_new_tokens=4), expected_policy_version=7)
+    options = dict(expected_policy_version=7)
     options.update(kwargs)
     return generate_with_retries(
         backend,
@@ -81,8 +82,7 @@ def test_retries_only_failures_and_restores_original_order_without_regeneration(
         GenerationBatch(7, (r2, r0), (failed("r1"),)),
         GenerationBatch(7, (r1,), ()),
     )
-    config = GenerationConfig(max_new_tokens=4)
-    batch = run(backend, config=config)
+    batch = run(backend)
     assert batch.results == (r0, r1, r2)
     assert batch.results[0] is r0
     assert batch.failures == ()
@@ -92,7 +92,7 @@ def test_retries_only_failures_and_restores_original_order_without_regeneration(
         ["r1"],
     ]
     assert backend.calls[1][0][0] is backend.calls[0][0][1]
-    assert all(call[1] is config and call[2] == 7 for call in backend.calls)
+    assert all(call[1] == 7 for call in backend.calls)
     assert backend.events == []  # Lifecycle belongs to the caller.
 
 
@@ -187,11 +187,10 @@ def test_mutated_report_is_rechecked_without_full_token_scans(kind: str) -> None
 
 
 @pytest.mark.parametrize("length,reason", [(5, "eos"), (3, "length")])
-def test_contextual_length_limits_reject_inconsistent_completion(length: int, reason: str) -> None:
+def test_runtime_does_not_impose_a_plugin_specific_length_limit(length: int, reason: str) -> None:
     record = GenerationResult("r0", (42,) * length, (-0.7,) * length, reason)
     backend = ScriptedRollout(GenerationBatch(7, (record,), ()))
-    with pytest.raises(ProtocolViolationError, match="response length"):
-        run(backend, [GenerateRequest("r0", (10,))])
+    assert run(backend, [GenerateRequest("r0", (10,))]).results == (record,)
 
 
 def test_exact_length_limit_is_a_success() -> None:
@@ -241,7 +240,6 @@ def test_invalid_inputs_fail_before_backend_execution(requests: object) -> None:
         ("expected_policy_version", -1, ProtocolViolationError),
         ("expected_policy_version", True, ProtocolViolationError),
         ("expected_policy_version", 7.0, ProtocolViolationError),
-        ("config", {}, ConfigurationError),
     ],
 )
 def test_invalid_controls_fail_before_backend_execution(field, value, error_type) -> None:
@@ -305,4 +303,56 @@ def test_retry_exhaustion_still_releases_resources_in_existing_lifecycle_scope()
     with pytest.raises(PluginExecutionError, match="exhausted"):
         with managed_plugin(descriptor, PluginContext(BackendConfig())) as managed:
             run(cast(RolloutBackend, managed), [GenerateRequest("r0", (10,))], max_attempts=1)
+    assert backend.events == ["initialize", "shutdown"]
+
+
+def test_user_options_reach_backend_initialization_and_remain_fixed_across_retries() -> None:
+    class BackendConfig(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        max_new_tokens: int = Field(strict=True, gt=0)
+
+    class ConfiguredRollout(ScriptedRollout):
+        def initialize(self, context: PluginContext) -> None:
+            assert isinstance(context.config, BackendConfig)
+            self.config = context.config
+            self.configs_used = []
+            super().initialize(context)
+
+        def generate(self, requests, *, expected_policy_version):
+            self.configs_used.append(self.config)
+            self.calls.append((tuple(requests), expected_policy_version))
+            if len(self.calls) == 1:
+                return GenerationBatch(expected_policy_version, (), (failed("r0"),))
+            length = self.config.max_new_tokens
+            return GenerationBatch(
+                expected_policy_version,
+                (GenerationResult("r0", (42,) * length, (-0.7,) * length, "length"),),
+                (),
+            )
+
+    backend = ConfiguredRollout()
+    descriptor = PluginDescriptor(
+        PluginMetadata(
+            "configured",
+            PluginKind.ROLLOUT,
+            "0.1",
+            SDK_API_VERSION,
+            frozenset(),
+            frozenset(),
+            False,
+            False,
+            False,
+        ),
+        BackendConfig,
+        lambda: backend,
+    )
+    registry = PluginRegistry()
+    registry.register(descriptor)
+    selection = PluginSelection(plugin="configured", options={"max_new_tokens": 6})
+    config = validate_plugin_options(selection, kind=PluginKind.ROLLOUT, registry=registry)
+    with managed_plugin(descriptor, PluginContext(config)) as managed:
+        batch = run(cast(RolloutBackend, managed), [GenerateRequest("r0", (10,))])
+    assert len(batch.results[0].response_ids) == 6
+    assert len(backend.calls) == 2
+    assert all(item is config for item in backend.configs_used)
     assert backend.events == ["initialize", "shutdown"]

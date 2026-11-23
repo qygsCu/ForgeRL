@@ -26,7 +26,7 @@ from forgerl.sdk.plugins import (
     ValidatedPluginConfigs,
 )
 from forgerl.sdk.rewards import RewardPlugin
-from forgerl.sdk.rollout import GenerationConfig, RolloutBackend
+from forgerl.sdk.rollout import RolloutBackend
 from forgerl.sdk.schemas import (
     GenerateRequest,
     GenerationBatch,
@@ -53,7 +53,6 @@ __all__ = [
     "ForgeRLError",
     "GenerateRequest",
     "GenerationBatch",
-    "GenerationConfig",
     "GenerationFailure",
     "GenerationResult",
     "InvalidStateTransitionError",
