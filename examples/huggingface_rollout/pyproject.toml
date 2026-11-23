@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forgerl-huggingface-rollout"
+version = "0.1.0.dev0"
+description = "Learning scaffold for a local Transformers rollout plugin for ForgeRL"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["forgerl>=0.1.0.dev0", "pydantic>=2,<3"]
+
+[project.optional-dependencies]
+inference = ["transformers"]
+
+[project.entry-points."forgerl.rollout"]
+huggingface = "forgerl_huggingface_rollout:HuggingFaceRollout"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["forgerl_huggingface_rollout*"]
+namespaces = false

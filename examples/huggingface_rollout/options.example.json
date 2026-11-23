@@ -1,0 +1,5 @@
+{
+  "weights_path": "D:/Models/Qwen2.5-0.5B-Instruct",
+  "policy_version": 0,
+  "max_new_tokens": 32
+}
