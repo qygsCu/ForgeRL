@@ -12,6 +12,7 @@
    - DataProto.batch中存放input_id, attention_mask和positiom_ids，读取
    - 调用generate()生成rollout
    - 补齐长度，切出prompt和response，为回答补全位置编号和有效位置mask，封装返回值，切回训练模式
+   - 由于verl支持top-p, top-k, temperature等参数，而PPO算法要求拿到原生的log_prob，所以verl先采样一次，再算一次前向传播拿到log_prob，而不使用return_dict_in_generate=True直接拿到log_prob。forgerl目前不支持top-k等参数的指定，如果后续需要拓展此功能，需要注意这一点
 注意：verl的多回答采样已在上层生成多个重复prompt，_generate_minibatch()中不需要考虑
 
 

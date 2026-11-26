@@ -1,133 +1,149 @@
-# Hugging Face Rollout 学习框架
+﻿# Hugging Face Rollout
 
-这是独立可安装的插件框架，注册在 `forgerl.rollout` 下，名称为 `huggingface`。
-当前仅完成声明、配置、调用前置检查和资源引用清理；**尚不能加载模型或生成回答**。
-`initialize()` 和 `generate()` 的核心位置明确抛出 `NotImplementedError`，由负责人实现。
-不依赖 Runtime 私有代码，不修改核心仓库的后端名称分支。
+独立可安装的 CPU/float32 Transformers 推理插件，入口点为 `forgerl.rollout:huggingface`。
+实现了本地/Hub 权重加载、小 batch 生成、逐 Token 原始策略 logprob 提取及结果合并。
+当前验证以确定性的推理替身为主；没有声称已在真实预训练模型上完成验收。
 
-## 安装与查看
+## 安装与配置
 
-在已经安装 ForgeRL 的环境中，从仓库根目录执行：
+先安装 ForgeRL。在仓库根目录执行：
 
 ```bash
-python -m pip install ./examples/huggingface_rollout
+python -m pip install -e "./examples/huggingface_rollout[inference]"
 forgerl plugin inspect huggingface --kind rollout
 forgerl plugin validate huggingface --kind rollout --options examples/huggingface_rollout/options.example.json
 ```
 
-配置校验只验证结构和参数，不证明模型目录存在、Hub 模型可访问或推理可用。
-选项文件中的路径是占位示例。也可使用 `options.hub.example.json` 校验模型名称模式。
-实际参数来自用户的 `PluginSelection.options`，由插件的配置类校验后，经
-`initialize(PluginContext(config))` 传入；generate 不接收采样配置。
+`inference` extra 安装 Transformers。插件发现、配置校验和替身测试不需要该 extra；
+初始化时才导入 Transformers。真实推理时应记录实测的 Transformers/PyTorch 版本组合。
+
+所有设置由用户 `PluginSelection.options` 提供，校验为插件配置后经 `initialize(PluginContext)`
+传入。generate 只接收请求及 expected_policy_version，不接收采样覆盖参数。
 
 | 字段 | 约束 | 用途 |
 | --- | --- | --- |
-| weights_path | 与 model_name 二选一；非空、非纯空白字符串，不自动 strip | 本地完整模型目录，包含配置与权重 |
-| model_name | 与 weights_path 二选一；非空、非纯空白字符串 | Hugging Face Hub 模型 ID，如 Qwen/Qwen2.5-0.5B-Instruct |
-| policy_version | 非负 int，拒绝 bool/字符串 | 成功加载后声明实际权重版本 |
-| max_new_tokens | 正 int，拒绝 bool/字符串 | 插件内部控制并验证生成上限 |
+| weights_path | 与 model_name 二选一，非空字符串 | 本地完整模型目录；不存在时报错，不回退到 Hub |
+| model_name | 与 weights_path 二选一，非空字符串 | Hugging Face Hub 模型 ID；允许标准下载及缓存 |
+| policy_version | 必填非负 int，拒绝 bool/字符串 | 加载成功后声明的权重版本 |
+| max_new_tokens | 必填正 int | 每条请求的生成上限 |
+| batch_size | 正 int，默认 32 | 一次 model.generate 调用最多处理的请求数 |
 
-配置冻结并拒绝未知参数。首版固定 CPU/float32、temperature=1，不做 top-k/top-p
-截断或其他分布修改；因此暂不暴露这些字段。系统持有匹配的 tokenizer，插件不创建它。
-采样参数在同一个已初始化实例及其重试过程中不变。
+配置冻结且拒绝未知字段。不会 strip 合法路径，也不会在配置校验时访问网络或加载模型。
+本地选项见 `options.example.json`；Hub 选项见 `options.hub.example.json`。CPU 首次冒烟可设置
+batch_size=1 或 2、max_new_tokens=8，避免一开始保留过大的完整词表 logits。
 
-本地模式：
+## 执行路径
 
-```json
-{"weights_path": "D:/Models/Qwen2.5-0.5B-Instruct", "policy_version": 0, "max_new_tokens": 32}
-```
+1. initialize 加载真实预训练完整权重；本地模式使用 local_files_only=True，Hub 模式允许
+   下载/缓存。设置 CPU/float32、eval，检查 decoder-only、生成能力及生成配置后才发布状态。
+2. Runtime 检查请求类型、非空、唯一 ID 和预期版本的类型/范围。插件 generate 信任
+   这些前置条件，只检查自身初始化状态与实际版本匹配，并固定原始请求顺序。
+3. 按 `requests[start:start + batch_size]` 切片，分别调用 `_generate_minibatch()`。
+   例如 5 条请求、batch_size=2，调用大小为 2、2、1；不会漏尾项或添加空 batch。
+4. 每个小 batch 根据其最长 Prompt 左 Padding，同时构造 attention_mask。模板、分词、
+   BOS 插入仍属于系统，插件不创建 tokenizer。HF 根据 attention_mask 处理位置。
+5. 在 inference_mode 下调用 model.generate，使用新建的 HF GenerationConfig，明确随机
+   采样、temperature=1、top_k=0、top_p=1，不继承 checkpoint 的截断、惩罚或 forced EOS。
+   仅从模型生成配置取 EOS/PAD。没有 PAD 时优先复用首个 EOS；两者均无时用 0 作内部填充。
+6. 切掉小 batch 的 Padding 后 Prompt 宽度，逐步对原始 logits 做 float32 log_softmax，
+   取实际采样 Token 的概率。不会额外堆叠一份 `[B,R,V]` 完整 logits；HF 返回的
+   全词表 logits 与缓存仍有内存开销，小 batch 返回后释放这些局部引用。
+7. 每条结果保留第一个实际 EOS 及其概率，删除其后的内部 Padding；不能根据 PAD ID
+   删除 Token，因为 PAD/EOS 可以共用 ID，PAD ID 也可能是实际采样输出。
+8. 没有 EOS 时必须达到 max_new_tokens，标记 length；恰好上限生成 EOS 仍标记 eos。
+   检查引擎输出形状、Prompt 前缀、步骤对齐、词表索引以及选中概率的有限性/符号。
+9. 将成功结果和可归因的暂时失败分别合并到 GenerationBatch.results/failures，
+   各自保留原始请求顺序，使用实际已加载版本。Runtime 重试失败项后恢复完整结果顺序。
 
-Hub 模式：
+这里仅借鉴负责人提供的 verl HFRollout 的分块组织方式；不引入其 DataProto、FSDP、
+分布式状态或返回侧 Padding。最终公共结果仍是 ForgeRL 未 Padding 的 GenerationResult。
 
-```json
-{"model_name": "Qwen/Qwen2.5-0.5B-Instruct", "policy_version": 0, "max_new_tokens": 32}
-```
+## 失败与支持边界
 
-二者不能同时非空，也不能同时省略或为 null。模型名称模式在 HF-01 完成后，由
-`from_pretrained(model_name)` 按 HF 标准行为下载并复用缓存；配置校验不联网。
-本地路径模式需检查目录并使用 `local_files_only=True`，失败时不能自动回退为 Hub ID。
+- 通过 Runtime 调用时，空请求、重复 ID、非法版本要求由 Runtime 在执行前拒绝。
+  直接调用插件必须满足相同前置条件；插件不提供重复输入防御。实际版本不匹配仍抛 WeightSyncError。
+- 超过模型声明的上下文长度、非法 EOS/PAD 配置明确失败，不静默截断或更换模型。
+- 仅当 model.generate 抛出 TimeoutError，且该次小 batch 只有一个请求时，返回对应
+  request_id 的 GenerationFailure(retryable=True)，保留其他成功项并继续后续小 batch。
+  这里只识别引擎/包装层已抛出的超时；插件没有计时、强制超时或取消机制。
+- 多请求小 batch 的异常无法归因到某一请求，直接抛出，不自动拆批。
+  配置错误、协议错误、未知异常、下载错误和 OOM 同样向上传播；发生这些错误时，
+  整次调用不会交付已完成的部分结果。不会把所有异常都标记为可重试失败。
+- 重试仍属于 Runtime；插件内部不重试，不修改采样设置或根据调用要求重新贴版本标签。
+- 单调用方串行使用，没有并发权重切换、流式输出、LoRA/FSDP、GPU 或热更新支持。
+- shutdown 释放持有引用并清空状态；不承诺清除外部引用或强制回收全部内存。
 
-## 负责人实现顺序
-
-1. **HF-01，initialize：加载与发布状态。** 在方法内部导入 Transformers，使用
-   `AutoModelForCausalLM.from_pretrained` 加载真实预训练模型：weights_path 模式只用
-   本地文件，model_name 模式允许从 Hub 下载/读取缓存。两种模式都明确 CPU/float32。
-   检查模型及 EOS 等生成配置，调用 eval。所有步骤成功后再保存
-   `_model`、`_config`、`_policy_version`。失败时不发布版本。完成后再用实际
-   Transformers 类型替换 `_model` 当前的 object 注解。
-2. **HF-02，generate：使用 HF 推理 API。** 先处理单请求，再顺序处理多个请求。
-   输入 Token IDs 的张量为 `[1, P]`；构造匹配的 attention_mask。在 inference_mode
-   下调用 model.generate。显式指定随机采样、关闭截断/惩罚/强制 EOS 等分布修改，
-   不直接沿用模型自带的采样默认值。不能重新分词、补 BOS 或应用模板。
-3. **HF-03，generate：转换输出。** 从完整 sequences 切掉 P 个 Prompt Token，
-   用每步原始 logits 的 log_softmax 取实际采样 Token 对应的值。若使用
-   `output_logits=True`，还需 `return_dict_in_generate=True`；它保留全词表分数，
-   首次用短输出验证，后面再测内存成本。保留实际第一个 EOS 和概率，检查长度及
-   停止原因，转成 tuple，创建 GenerationResult/GenerationBatch。
-
-不要通过重写 `_policy_version` 来满足预期版本。现在没有热更新与并发控制机制，
-单调用方串行使用；shutdown 清除引用不等于释放所有可能被外部持有的模型内存。
-不要在生成异常时自动补零、静默少返回一条、统一标记 retryable=True 或内部重试。
-第一次可以先让异常终止整次调用；出现明确的可恢复请求失败后再定义分类。
-
-实现核心前，在专用推理环境安装可选依赖：
+## 验证
 
 ```bash
-python -m pip install "./examples/huggingface_rollout[inference]"
+# 插件安装后运行确定性引擎替身测试
+python -m pytest examples/huggingface_rollout/tests -q
+# 主仓库真实安装/发现/配置/加载边界测试；内部也运行上述测试
+python -m pytest tests/integration/test_huggingface_scaffold_installed.py -q
 ```
 
-当前框架不执行下载/加载；上述模型名称下载路径由负责人在 HF-01 实现。
-Transformers 尚未选定经过实测的版本，完成真实推理后应记录
-版本组合。主仓库 CPU 测试、插件发现和配置校验不需要可选推理依赖。
+替身测试覆盖分块边界、不同 Prompt 长度、提前 EOS、多个 EOS、PAD/EOS 共用、生成 PAD、
+无 EOS、长度上限、原始 logprob 独立数学参考、协议错误、版本和生命周期及后续块失败；
+还覆盖单请求超时、混合成功/失败、多请求超时的异常传播和 Runtime 仅重试失败项。
+这些测试不证明 HF 实际生成实现、位置处理或真实模型概率已经正确；仍需用预训练小模型
+做加载和批量生成冒烟，再用独立前向计算核对每条有效 Response Token 的 logprob。
 
-## 完成后的验收清单（目前待实现、待验证）
+验证记录见下方决策记录。替身可验证错误分类和重试数据流，不能证明本地 Transformers
+会自然产生这些暂时异常。未安装 Transformers 或下载模型，未运行真实 HF/GPU 推理。
 
-- 真实模型目录加载、Hub 首次下载及缓存复用；无效目录/下载失败时状态未发布；关闭可重复执行。
-- 未初始化/关闭后拒绝 generate；错误策略版本拒绝执行。
-- 单请求成功、多个请求的身份对应及共享 Prompt 多次采样。
-- 第一个 Token 为 EOS、提前 EOS、恰好长度上限；EOS 与 PAD 共用 ID 时不误删。
-- Token 和 logprob 对齐，结果无 Padding，按插件配置检查长度；独立前向核对概率。
-- 使用已有 generate_with_retries 调用；测试用故障注入与真实模型验证应分别报告。
+## WeightSnapshot
 
-当前安装集成测试明确检查框架中的 NotImplementedError。完成 HF-01 后，应把这项
-阶段性断言替换成真实加载成功/失败及状态发布测试，不能把“核心未实现”长期当验收标准。
+当前配置表达启动来源。WeightSnapshot 描述已发布权重制品的 uri、policy_version、
+format、checksum 和协议版本；不会自动下载或验证文件。当前版本来自调用方声明，未验证
+制品清单，不能伪造 checksum。HF revision 与 RL policy_version 不同，真实验收时应记录
+解析后的 revision，并由系统使用匹配 tokenizer。load_weights/热更新尚未实现。
 
-参考：[模型加载 API](https://huggingface.co/docs/transformers/en/main_classes/model)、
-[生成与原始 logits](https://huggingface.co/docs/transformers/en/main_classes/text_generation)。
+## 决策记录：真实模型推理按小 batch 执行（2026-11-24）
 
-## 设计记录：先交付可检查框架，核心由负责人实现（2026-11-23）
+- 要解决的问题：整批请求占用过多推理/输出 logits 内存，需要正确分块并合并轨迹。
+- 当前场景与约束：固定 CPU/float32 权重，插件配置持有 batch_size 和生成上限；Tokenizer 在系统侧。
+- 最简单替代方案：逐条生成容易验证但没有批量执行；整批生成缺少内存上界控制。
+- 选择方案及理由：保留负责人新增的 batch_size；直接范围切片，不引入调度器或后端基类。
+- 核心不变量：正常返回时每条请求恰好对应一个结果或失败；保留 EOS 和相应概率；
+  输出未 Padding；版本不变；抛出异常时没有部分交付，Runtime 成功返回时结果完整。
+- 验证证据：安装集成及插件内确定性测试，具体结果由交付记录报告；真实模型待验证。
+- 已知代价和风险：每个小 batch 仍保留全词表 logits；改变分块大小可能改变随机数消费及回答，
+  不承诺不同 batch_size 下回答一致。采样分布与位置正确性需要实际 HF 模型验收。
+- 何时重新评估：真实 Profile 显示 logits、Padding 或 CPU 吞吐是瓶颈时，再决定优化方式。
+- 状态：Experimental；代码已实现，真实模型验收未完成。
 
-- 要解决的问题：负责人需要独立完成权重状态与生成概率核心路径，同时复用插件工程样板。
-- 当前场景与约束：本地 Transformers API，真实预训练完整权重，单调用方、CPU/float32；用户配置在初始化传入，不恢复公共 GenerationConfig。
-- 最简单替代方案：先写独立脚本；本次复用数学奖励示例的独立发行包结构，让发现与配置校验可先验证。
-- 选择方案及理由：只实现配置、元数据、入口点、前置检查和引用清理；核心保留明确异常与 HF-01/02/03 标记，不用假成功结果替代实现。
-- 核心不变量：未完成初始化不发布版本；generate 保留实际版本约束；tokenizer 在系统侧；不隐式修改采样分布。
-- 验证证据：主仓库的安装集成测试从临时独立环境验证入口点、配置、核心未实现时明确失败与清理；结果由交付说明报告。
-- 已知代价和风险：当前不能推理，前置检查不证明实际模型或概率正确；推理依赖版本尚未实测。
-- 何时重新评估：完成真实模型验收、需要 GPU 或测出输出 logits 的内存成本后再调整。
-- 状态：框架为 Required；HF-01/02/03 为负责人待实现内容，不能视为插件已完成。
+参考：[HF 模型加载](https://huggingface.co/docs/transformers/en/main_classes/model)、
+[生成配置与原始 logits](https://huggingface.co/docs/transformers/en/main_classes/text_generation)。
 
-本次框架验证：安装集成测试 1 项通过（临时 venv 中离线安装、真实入口点与 CLI
-检查、严格配置及未实现状态检查）；全仓 Ruff、格式检查通过，主源码与插件共
-22 个源文件 mypy 通过。未重跑全量回归，未安装推理 extra 或下载/加载模型，
-未验证实际生成、logprob、GPU 或权重切换。
+## 决策记录：可信内部输入不重复校验（2026-11-24）
 
-## 模型来源与 WeightSnapshot 的边界
+- 要解决的问题：Runtime、插件入口和私有小 batch 方法重复检查同一条件，增加阅读与维护负担。
+- 当前场景与约束：单调用方，通过既有配置校验/managed_plugin/generate_with_retries 进入插件。
+- 最简单替代方案：每层保留防御；负责人明确选择按责任入口校验。
+- 选择方案及理由：删除插件请求和版本参数的合法性检查、initialize 的配置类型/互斥重复检查，
+  以及私有方法的初始化与 eval/generate 可调用性检查；保留请求容器快照和类型标注收窄。
+- 核心不变量：实际版本匹配、生命周期合法性、加载资源条件与模型新输出的一致性继续检查。
+  私有方法只由已建立前置条件的 generate 调用，不承诺可独立执行。
+- 验证证据：非法请求与版本用例经 Runtime 进入；直接调用用例验证不重复结构校验。
+  相关安装/Runtime/生命周期测试 54 项通过，安装测试内部另运行 27 项插件测试；
+  全仓 Ruff、格式及主源码/插件共 22 个源文件的 mypy 通过。未重跑全量回归或真实模型测试。
+- 已知代价和风险：绕过 Runtime 的调用方若违反契约，错误不保证由插件明确分类。
+- 何时重新评估：出现新的外部入口时，在该入口明确校验责任，不自动在所有下游恢复防御。
+- 状态：Required；规则已加入根目录 AGENTS.md，未新建拼写错误的 AGNETS.md。
 
-当前配置表达启动来源，不宣称已经验证权重完整性。WeightSnapshot 描述已发布的
-权重制品：uri、policy_version、format、checksum 及协议版本；它不是模型对象，
-也不自动下载、加载或验证文件。现有 SDK 仅检查这些字段形式是否合法。
+## 决策记录：可归因的暂时失败交由 Runtime 重试（2026-11-24）
 
-后续 Trainer 发布权重后，Worker 应先解析 Snapshot、验证制品与支持的格式，加载
-成功后再报告新版本。本插件尚未实现 load_weights 或热更新，不通过本次框架提前承诺。
-Hub 模型名称不直接提供 ForgeRL 的校验和与版本清单，不能伪造 checksum 来包装成
-Snapshot；如以后统一启动与权重更新，应先解析为固定制品，再定义完整性清单。
-多分片目录如何计算 checksum 也需要定义，不能只对路径字符串取哈希。
-
-HF revision 标识仓库版本，与 RL 的 policy_version 不同。使用 Hub 默认分支时，
-名称不是不可变制品标识；真实验收应记录解析后的 revision 和软件版本，并让系统
-tokenizer 使用匹配的来源。当前 policy_version 仍是调用方声明，没有完整性证明。
-
-两种来源配置及二选一校验已完成。下载、缓存、完整性与权重切换尚未实测；核心继续
-由负责人实现。参考：[HF 模型加载](https://huggingface.co/docs/transformers/en/main_classes/model)、
-[Hub 下载与缓存](https://huggingface.co/docs/huggingface_hub/en/guides/download)。
+- 要解决的问题：单请求的暂时失败不应丢弃其他成功请求，也不应掩盖配置/引擎错误。
+- 当前场景与约束：本地同步 HF generate 没有逐行错误报告；多请求异常无法精确归因。
+- 最简单替代方案：全部异常向上抛出；代价是无法利用现有 GenerationFailure/Runtime 重试。
+- 选择方案及理由：只在单请求 model.generate 调用抛出 TimeoutError 时生成可重试失败，
+  其他异常继续抛出；不增加异常基类、拆批回退、插件内部重试或超时执行机制。
+- 核心不变量：正常返回时每条请求恰好一个结果或失败；成功项不重试；请求 ID 和版本不变；
+  仅 Runtime 消耗重试预算；未知错误不转换为可重试失败。
+- 验证证据：安装集成与 Runtime 测试 41 项通过，安装测试内部另运行 35 项插件替身测试；
+  故障注入验证失败前后成功项保留、Runtime 只重试失败 ID，以及其他异常原样传播。
+  全仓 Ruff/格式检查及主源码/插件共 22 个源文件的 mypy 通过；未重跑全量回归或真实模型测试。
+- 已知代价和风险：默认 batch_size>1 时只有实际单请求调用适用；TimeoutError 的可恢复性
+  是当前约定，仍可能耗尽重试预算；真实引擎异常行为和恢复能力尚未验证。
+- 何时重新评估：引擎提供明确的逐请求错误信息，或真实运行出现可识别的其他暂时错误时。
+- 状态：Experimental。

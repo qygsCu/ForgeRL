@@ -37,9 +37,12 @@ class RolloutBackend(PluginLifecycle, Protocol):
         exceptions, protocol violations, or resource exhaustion into retryable
         failures. This method does not retry failed requests internally.
 
-        Before generating, reject a negative/non-integer version requirement
-        with ProtocolViolationError and a loaded-weight version mismatch with
-        WeightSyncError. Pin those actual weights for the entire attempt; the
+        The caller guarantees a nonempty sequence of valid requests with unique
+        IDs and a non-negative integer version requirement (excluding bool).
+        Runtime enforces these input preconditions; plugins need not repeat
+        those checks. Direct callers must uphold the same preconditions.
+        Reject a loaded-weight version mismatch with WeightSyncError.
+        Pin those actual weights for the entire attempt; the
         output version reports the weights used, never merely the requested
         label. A backend must serialize weight changes with generation.
 

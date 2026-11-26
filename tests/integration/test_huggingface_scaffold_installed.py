@@ -114,6 +114,7 @@ for key, value in (
     ('weights_path', ''), ('weights_path', '  '), ('weights_path', 1),
     ('policy_version', -1), ('policy_version', True), ('policy_version', '0'),
     ('max_new_tokens', 0), ('max_new_tokens', True), ('max_new_tokens', 1.0),
+    ('batch_size', 0), ('batch_size', -1), ('batch_size', True), ('batch_size', 1.0),
     ('temperature', 0.8),
 ):
     try:
@@ -136,23 +137,78 @@ except PluginExecutionError:
     pass
 else:
     raise AssertionError('uninitialized generate must fail')
+from types import SimpleNamespace, ModuleType
+from pathlib import Path
+import torch
+
+calls = []
+class FakeModel:
+    config = SimpleNamespace(is_encoder_decoder=False)
+    generation_config = SimpleNamespace(eos_token_id=2)
+    def to(self, device):
+        assert device == 'cpu'
+        return self
+    def eval(self):
+        self.evaluated = True
+        return self
+    def can_generate(self):
+        return True
+class Loader:
+    error = None
+    @classmethod
+    def from_pretrained(cls, source, **kwargs):
+        calls.append((source, kwargs))
+        if cls.error:
+            raise cls.error
+        return FakeModel()
+module = ModuleType('transformers')
+module.AutoModelForCausalLM = Loader
+sys.modules['transformers'] = module
+plugin.initialize(PluginContext(hub))
+assert plugin._model.evaluated and plugin._policy_version == 0
+assert calls[-1] == (hub.model_name, dict(local_files_only=False, dtype=torch.float32))
 try:
-    class OtherConfig(BaseModel):
+    plugin.initialize(PluginContext(hub))
+except PluginExecutionError:
+    pass
+else:
+    raise AssertionError('duplicate initialization')
+plugin.shutdown()
+plugin.shutdown()
+directory = Path('weights')
+directory.mkdir()
+local = HuggingFaceRolloutConfig(weights_path=str(directory), policy_version=7, max_new_tokens=32)
+plugin.initialize(PluginContext(local))
+assert plugin._policy_version == 7
+assert calls[-1][1]['local_files_only'] is True
+plugin.shutdown()
+for settings, error in ((config, ConfigurationError), (hub, OSError)):
+    Loader.error = OSError('download failed')
+    try:
+        plugin.initialize(PluginContext(settings))
+    except error:
         pass
-    plugin.initialize(PluginContext(OtherConfig()))
+    else:
+        raise AssertionError('loading must fail')
+    assert plugin._model is None and plugin._config is None and plugin._policy_version is None
+Loader.error = None
+FakeModel.config = SimpleNamespace(is_encoder_decoder=True)
+try:
+    plugin.initialize(PluginContext(hub))
 except ConfigurationError:
     pass
 else:
-    raise AssertionError('wrong config must fail')
-try:
-    plugin.initialize(PluginContext(config))
-except NotImplementedError as exc:
-    assert 'HF-01' in str(exc)
-else:
-    raise AssertionError('scaffold must not claim to load weights')
-assert plugin._model is None and plugin._policy_version is None and plugin._config is None
-plugin.shutdown()
-plugin.shutdown()
-assert 'transformers' not in sys.modules
+    raise AssertionError('encoder-decoder must be rejected')
+assert plugin._model is None and plugin._policy_version is None
+sys.modules.pop('transformers')
 """,
+    )
+    run(
+        str(python),
+        "-m",
+        "pytest",
+        str(package / "tests"),
+        "-q",
+        "-p",
+        "no:cacheprovider",
     )
