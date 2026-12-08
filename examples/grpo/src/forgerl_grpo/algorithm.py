@@ -67,8 +67,8 @@ class GRPOAlgorithm:
         need not be contiguous. Determining the intended group size and prompt
         membership belongs to the producer/training admission boundary.
 
-        No training admission runtime exists yet. This first algorithm consumer
-        therefore rejects absent rewards and groups with fewer than two members.
+        Rewards are optional in the shared trajectory schema. This algorithm
+        rejects absent rewards and groups with fewer than two members.
         It does not repeat the trajectory's structural or per-element validation.
         The result preserves reward dtype and device and never requires gradients.
         """

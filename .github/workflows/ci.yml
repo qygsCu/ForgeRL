@@ -14,9 +14,20 @@ concurrency:
 
 jobs:
   quality:
-    name: Python 3.11 quality checks
-    runs-on: ubuntu-latest
+    name: Python 3.11 / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      PYTHONIOENCODING: utf-8
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
 
     steps:
       - name: Check out repository
@@ -27,11 +38,14 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            examples/*/pyproject.toml
 
       - name: Install project and development tools
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[dev]"
 
       - name: Lint
@@ -44,7 +58,30 @@ jobs:
         run: python -m mypy src
 
       - name: Test
-        run: python -m pytest
+        run: python -m pytest -q --junitxml=outputs/pytest.xml
 
-      - name: Build package
-        run: python -m build
+      - name: Verify tests catch a deliberate GRPO bug
+        run: python scripts/check_advantage_mutation.py
+
+      - name: Build core and independent plugin distributions
+        run: |
+          python -m build --no-isolation --outdir outputs/distributions .
+          python -m build --no-isolation --outdir outputs/distributions examples/math_reward
+          python -m build --no-isolation --outdir outputs/distributions examples/grpo
+          python -m build --no-isolation --outdir outputs/distributions examples/pytorch_trainer
+          python -m build --no-isolation --outdir outputs/distributions examples/huggingface_rollout
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence-${{ matrix.os }}
+          path: |
+            outputs/pytest.xml
+            outputs/mutation-check.json
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: distributions-${{ matrix.os }}
+          path: outputs/distributions/*

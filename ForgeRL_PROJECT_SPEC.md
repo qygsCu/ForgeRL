@@ -8,7 +8,7 @@ description: 可扩展且具备策略版本感知能力的 LLM 强化学习训�
 owner: 侯芃泽
 development_mode: 单人开发
 status: planning
-document_version: 0.1
+document_version: 0.7
 start_date: 2026-09-29
 target_v0_1: 2026-11-23
 target_v1_0: 2027-01-18
@@ -276,6 +276,8 @@ elif rollout_backend == "vllm":
 #### AlgorithmPlugin
 
 负责声明算法所需角色、将轨迹转为训练批次并计算算法损失。它不负责创建进程、选择 GPU 或保存 Checkpoint。
+
+以下带服务和模型容器的接口是长期设计草案。当前已实现 CPU MVP 的最小 `AlgorithmPlugin.compute_loss`，通过 `forgerl.algorithm` 加载算法插件；见 [ADR-0013](docs/adr/0013-grpo-loss-contract.md) 和 [CPU GRPO 契约](docs/design_notes/grpo最小实现.md)。不得将下列预留类型直接视为本次实现清单。
 
 ```python
 class AlgorithmPlugin(Protocol):
@@ -552,6 +554,20 @@ v1.0 不强制实现完全自动的 Worker 热重启。可靠地检测失败、�
 - 梯度累积按有效 Response Token 数归一化，避免长度改变 Loss 尺度。
 - Old Logprob 必须来自轨迹记录的策略版本，不得使用训练后的当前策略重新生成。
 - 训练单步结果应与独立参考实现对齐，误差阈值在测试中明确规定。
+
+### 10.3 当前 CPU MVP 范围（2026-12-08）
+
+负责人确认先采用 CPU、float32、单进程串行执行；GRPO 保持 Algorithm 插件形态，并启用 KL 正则项，实际训练的 `kl_coef` 必须为有限正值。组内 Advantage 使用总体标准差（`correction=0`）与 `1e-6` epsilon，Clip Ratio 为 0.2，损失按有效 Response Token 总数归一化。评分失败时本次训练入口整批终止，不把失败奖励补为零；失败组过滤仍未实现。
+
+参考策略固定为训练起点，KL 采用采样 Token 的 k3 正则项，每批只执行一次优化器更新。已实现最小 SDK Loss 接口，实际 KL 系数由用户显式提供有限正值，详见 [CPU GRPO 契约](docs/design_notes/grpo最小实现.md)。启用 KL 后，即使组内 Advantage 全零，当前策略偏离参考策略时仍可能产生梯度，不能仅凭相同奖励跳过整个训练步骤。
+
+独立 GRPO 插件通过 `forgerl.algorithm:grpo` 接入，已实现 Advantage、Clip 策略损失和 k3 KL，并实现 SDK `AlgorithmPlugin.compute_loss(trajectories, *, new_logprobs, ref_logprobs)`；见 [ADR-0013](docs/adr/0013-grpo-loss-contract.md)。配置仅在上层校验，计算方法信任已初始化的生命周期前置条件。
+
+CPU Trainer 通过 `forgerl.trainer:pytorch` 接入，已实现本地当前/冻结参考模型、Response logprob、算法注入、反向传播、梯度裁剪、持续 Adam 状态及模型目录导出，见 [ADR-0015](docs/adr/0015-cpu-trainer-step.md)。SDK `TrainerBackend` 提供单步训练和模型导出，返回普通指标字典。缓存 SmolLM2-135M 的生成概率、完整前向概率和逐条无 Padding 前向已完成对齐。
+
+多步串行 Runtime 已通过公共 `RolloutBackend.load_weights(WeightSnapshot)` 接口完成同版本接纳、版本协调、完整目录发布和重新加载，见 [ADR-0016](docs/adr/0016-serial-runtime-weight-loading.md)。初始 v0 从 Trainer 实际导出，每次更新后生成 Manifest 和文件校验和、原子重命名目录并替换 latest.json。真实模型三步已完成 0→1→2→3 的版本链。当前配置为只包含实际消费者的 SerialTrainingConfig，不接受 Scheduler/Checkpoint 预留字段；完整恢复尚未实现。
+
+CPU MVP 不代替第八周的单 GPU、0.5B 模型验收。原单卡与 LoRA 规划保留为后续目标；算法、Trainer、KL 和恢复的实现状态以实际代码与测试为准。
 
 ## 11 权重同步与版本管理
 
@@ -832,7 +848,7 @@ algorithm:
   options:
     group_size: 4
     clip_ratio: 0.2
-    kl_coef: 0.0
+    kl_coef: 0.01  # 正值示例；CPU MVP 启用 KL，具体训练系数待确定
 
 rollout:
   plugin: transformers
