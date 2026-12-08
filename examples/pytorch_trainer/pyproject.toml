@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forgerl-pytorch-trainer"
+version = "0.1.0.dev0"
+description = "CPU PyTorch trainer with algorithm-driven updates and model export for ForgeRL"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["forgerl>=0.1.0.dev0", "pydantic>=2,<3", "torch"]
+
+[project.optional-dependencies]
+models = ["transformers>=4.46"]
+
+[project.entry-points."forgerl.trainer"]
+pytorch = "forgerl_pytorch_trainer:PyTorchTrainer"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["forgerl_pytorch_trainer*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

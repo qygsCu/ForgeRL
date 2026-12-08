@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from forgerl.sdk.lifecycle import PluginLifecycle
-from forgerl.sdk.schemas import GenerateRequest, GenerationBatch
+from forgerl.sdk.schemas import GenerateRequest, GenerationBatch, WeightSnapshot
 
 
 class RolloutBackend(PluginLifecycle, Protocol):
@@ -22,6 +22,16 @@ class RolloutBackend(PluginLifecycle, Protocol):
 
     Protocol typing describes obligations but does not enforce runtime checks.
     """
+
+    def load_weights(self, snapshot: WeightSnapshot) -> None:
+        """Synchronously load an immutable snapshot, preserving sampling settings.
+
+        The caller serializes load and generate within the initialized lifetime.
+        Verify actual artifact integrity and version before publishing loaded
+        state. Return only when generation can use that version. A failed load
+        must never relabel old weights as new. No concurrent hot swap is implied.
+        """
+        ...
 
     def generate(
         self,

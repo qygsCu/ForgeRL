@@ -1,5 +1,6 @@
 """Public SDK types exposed to ForgeRL plugins and runtime components."""
 
+from forgerl.sdk.algorithms import AlgorithmPlugin
 from forgerl.sdk.errors import (
     CheckpointError,
     ConfigurationError,
@@ -45,8 +46,10 @@ from forgerl.sdk.schemas import (
     validate_json_value,
     validate_reward_samples,
 )
+from forgerl.sdk.trainer import TrainerBackend
 
 __all__ = [
+    "AlgorithmPlugin",
     "CheckpointError",
     "ConfigurationError",
     "ErrorEnvelope",
@@ -78,6 +81,7 @@ __all__ = [
     "RuntimeEventType",
     "SDK_API_VERSION",
     "TrajectoryBatch",
+    "TrainerBackend",
     "ValidatedPluginConfigs",
     "WeightSyncError",
     "WeightFormat",
