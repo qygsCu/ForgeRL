@@ -1,0 +1,14 @@
+{
+  "dataset": "GSM8K",
+  "repository": "https://github.com/openai/grade-school-math",
+  "revision": "3101c7d5072418e28b9008a6636bde82a006892c",
+  "split": "train",
+  "selection": "first 8 records in source order (indices 0..7)",
+  "source_url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/train.jsonl",
+  "source_sha256": "17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465",
+  "subset_sha256": "e516513b30f5173be6d22f9302abb19db6ae69a3588aafc1e2bbdb986f2b2e23",
+  "record_count": 8,
+  "transformation": "question -> prompt; final answer after ####, strip whitespace and remove thousands commas -> reference_answer; discard solution reasoning",
+  "license": "MIT",
+  "license_url": "https://raw.githubusercontent.com/openai/grade-school-math/3101c7d5072418e28b9008a6636bde82a006892c/LICENSE"
+}

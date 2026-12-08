@@ -1,0 +1,9 @@
+{
+  "dataset": "ForgeRL simple arithmetic smoke data",
+  "source": "Manually constructed arithmetic expressions; not a subset of GSM8K",
+  "record_count": 16,
+  "ordering": "First 8 tasks cover all four operations and include 4 added tasks; the original 8 tasks are preserved in the dataset.",
+  "purpose": "CPU training pipeline diagnostics, not a held-out evaluation benchmark",
+  "operations": ["addition", "subtraction", "multiplication", "exact integer division"],
+  "answer_format": "Single ASCII digit as a string"
+}

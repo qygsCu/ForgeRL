@@ -1,0 +1,47 @@
+{
+  "run": {
+    "name": "simple-math-cpu",
+    "seed": 42,
+    "output_dir": "outputs/simple-math-cpu",
+    "execution_mode": "colocated_sequential"
+  },
+  "dataset": {
+    "path": "data/simple-math/train.jsonl"
+  },
+  "tokenizer": {
+    "path": "outputs/model-cache/Qwen2.5-0.5B-Instruct",
+    "use_chat_template": true
+  },
+  "system_prompt": "Your entire response must be exactly ONE digit from 0 to 9. Output that digit alone and stop immediately. Example: for 1 + 1 =, output exactly 2.",
+  "rollout": {
+    "plugin": "huggingface",
+    "options": {
+      "weights_path": "outputs/model-cache/Qwen2.5-0.5B-Instruct",
+      "policy_version": 0,
+      "max_new_tokens": 16,
+      "batch_size": 2
+    }
+  },
+  "reward": {
+    "plugin": "math_reward",
+    "options": {
+      "match_mode": "numeric"
+    }
+  },
+  "algorithm": {
+    "plugin": "grpo",
+    "options": {
+      "kl_coef": 0.01
+    }
+  },
+  "trainer": {
+    "plugin": "pytorch",
+    "options": {
+      "weights_path": "outputs/model-cache/Qwen2.5-0.5B-Instruct",
+      "learning_rate": 1e-06
+    }
+  },
+  "max_steps": 4,
+  "prompts_per_step": 2,
+  "group_size": 2
+}
