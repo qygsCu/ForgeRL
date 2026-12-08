@@ -11,13 +11,14 @@ from forgerl.config.models import PluginSelection
 from forgerl.runtime.discovery import discover_plugins
 from forgerl.runtime.registry import PluginRegistry
 from forgerl.runtime.rewards import run_reward_test
+from forgerl.runtime.training import run_training
 from forgerl.runtime.validation import validate_plugin_options
 from forgerl.sdk.errors import ConfigurationError, ForgeRLError
 from forgerl.sdk.plugins import PluginKind
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Define plugin commands without discovering or initializing plugins.
+    """Define training and plugin commands without discovering or initializing plugins.
 
     Parsed arguments include command, plugin_command, and kind. Inspect and
     validate also provide name; validate provides options as a Path. Kind is a
@@ -25,9 +26,11 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(
         prog="forgerl",
-        description="ForgeRL plugin discovery and configuration tools",
+        description="ForgeRL training and plugin tools",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    train_parser = commands.add_parser("train", help="Run CPU serial training from JSON config")
+    train_parser.add_argument("--config", type=Path, required=True, metavar="FILE")
     plugin_parser = commands.add_parser("plugin", help="Inspect installed plugins")
     plugin_commands = plugin_parser.add_subparsers(dest="plugin_command", required=True)
     kinds = [kind.value for kind in PluginKind]
@@ -62,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse arguments, dispatch plugin commands, and report expected failures.
+    """Parse arguments, dispatch commands, and report expected failures.
 
     Successful handlers return exit code 0; expected operation failures return 1.
     Argparse handles help and usage errors with SystemExit codes 0 and 2.
@@ -71,6 +74,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "train":
+            try:
+                with redirect_stdout(sys.stderr):
+                    report = run_training(args.config)
+            except (ValueError, RuntimeError) as exc:
+                raise ConfigurationError(f"training failed: {exc}") from exc
+            print(dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0
+
         if args.plugin_command == "test":
             # Keep plugin prints out of the machine-readable stdout report.
             with redirect_stdout(sys.stderr):

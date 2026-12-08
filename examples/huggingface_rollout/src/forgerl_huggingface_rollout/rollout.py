@@ -19,8 +19,10 @@ from forgerl.sdk import (
     PluginKind,
     PluginMetadata,
     ProtocolViolationError,
+    WeightSnapshot,
     WeightSyncError,
 )
+from forgerl.sdk.weights import verify_weight_snapshot
 
 
 class HuggingFaceRolloutConfig(BaseModel):
@@ -55,8 +57,8 @@ class HuggingFaceRolloutConfig(BaseModel):
 class HuggingFaceRollout:
     """Generate with one fixed model version and plugin-owned sampling settings.
 
-    No model loading in __init__. A single caller owns this instance; no weight
-    hot swap, concurrent lifecycle operations, or internal retries are supported.
+    No model loading in __init__. A single caller serializes synchronous weight
+    replacement and generation; concurrent hot swap/internal retries are unsupported.
     """
 
     metadata = PluginMetadata(
@@ -112,6 +114,29 @@ class HuggingFaceRollout:
         self._model = model
         self._config = config
         self._policy_version = config.policy_version
+
+    def load_weights(self, snapshot: WeightSnapshot) -> None:
+        """Verify and stage full CPU weights before switching actual version.
+
+        The upper caller owns initialization and serializes calls. The manifest
+        and files are resources checked at this loading boundary, not repeated
+        validation of config or caller-owned descriptor structure.
+        """
+        import torch
+
+        directory = verify_weight_snapshot(snapshot)
+        loader = import_module("transformers").AutoModelForCausalLM
+        model = loader.from_pretrained(str(directory), local_files_only=True, dtype=torch.float32)
+        model.to("cpu")
+        model.eval()
+        if (
+            model.config.is_encoder_decoder
+            or not model.can_generate()
+            or model.generation_config is None
+        ):
+            raise ConfigurationError("snapshot requires a generative decoder-only model")
+        self._model = model
+        self._policy_version = snapshot.policy_version
 
     def generate(
         self,

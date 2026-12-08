@@ -1,0 +1,3 @@
+{"prompt":"What is 1 + 1?","reference_answer":"2"}
+{"prompt":"What is 3 * 4?","reference_answer":"12"}
+{"prompt":"What is 1 / 2?","reference_answer":"0.5"}

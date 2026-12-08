@@ -1,0 +1,21 @@
+{
+  "run": {
+    "name": "cpu-serial",
+    "seed": 42,
+    "output_dir": "outputs/cpu-serial",
+    "execution_mode": "colocated_sequential"
+  },
+  "rollout": {"plugin": "huggingface", "options": {
+    "weights_path": "LOCAL_MODEL_DIRECTORY", "policy_version": 0,
+    "max_new_tokens": 1, "batch_size": 4
+  }},
+  "reward": {"plugin": "math_reward", "options": {"match_mode": "strict"}},
+  "algorithm": {"plugin": "grpo", "options": {"kl_coef": 0.01}},
+  "trainer": {"plugin": "pytorch", "options": {
+    "weights_path": "LOCAL_MODEL_DIRECTORY", "learning_rate": 0.000001
+  }},
+  "tasks": [{"prompt": "0+0=", "reference_answer": "0"}],
+  "max_steps": 3,
+  "prompts_per_step": 1,
+  "group_size": 4
+}

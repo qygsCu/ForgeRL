@@ -1,0 +1,23 @@
+{
+  "run": {
+    "name": "math-cpu",
+    "seed": 42,
+    "output_dir": "outputs/math-cpu",
+    "execution_mode": "colocated_sequential"
+  },
+  "dataset": {"path": "examples/serial_training/tasks.example.jsonl"},
+  "tokenizer": {"path": "LOCAL_MODEL_DIRECTORY", "use_chat_template": true},
+  "system_prompt": "Return only the final numeric answer. Do not include explanations, units, or surrounding whitespace.",
+  "rollout": {"plugin": "huggingface", "options": {
+    "weights_path": "LOCAL_MODEL_DIRECTORY", "policy_version": 0,
+    "max_new_tokens": 16, "batch_size": 4
+  }},
+  "reward": {"plugin": "math_reward", "options": {"match_mode": "numeric"}},
+  "algorithm": {"plugin": "grpo", "options": {"kl_coef": 0.01}},
+  "trainer": {"plugin": "pytorch", "options": {
+    "weights_path": "LOCAL_MODEL_DIRECTORY", "learning_rate": 0.000001
+  }},
+  "max_steps": 3,
+  "prompts_per_step": 1,
+  "group_size": 4
+}

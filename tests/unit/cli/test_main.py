@@ -348,3 +348,41 @@ def test_unexpected_errors_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
         cli.main(["plugin", "list"])
 
     assert exc_info.value is original_error
+
+
+def test_train_dispatch_keeps_stdout_json(monkeypatch, capsys):
+    def run(path):
+        assert path == Path("train.json")
+        print("backend progress")
+        return {"state": "FINISHED", "policy_version": 3}
+
+    monkeypatch.setattr(cli, "run_training", run)
+    monkeypatch.setattr(
+        cli, "discover_plugins", Mock(side_effect=AssertionError("entry owns discovery"))
+    )
+    assert cli.main(["train", "--config", "train.json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["policy_version"] == 3
+    assert "backend progress" in captured.err
+
+
+@pytest.mark.parametrize(
+    "error", [ConfigurationError("bad config"), OSError("missing"), RuntimeError("training failed")]
+)
+def test_train_failure_exit_code(monkeypatch, capsys, error):
+    monkeypatch.setattr(cli, "run_training", Mock(side_effect=error))
+    assert cli.main(["train", "--config", "train.json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(error) in captured.err
+
+
+def test_train_help_and_missing_config_do_not_run(monkeypatch, capsys):
+    run = Mock()
+    monkeypatch.setattr(cli, "run_training", run)
+    for arguments, expected_code in [(["train", "--help"], 0), (["train"], 2)]:
+        with pytest.raises(SystemExit) as error:
+            cli.main(arguments)
+        assert error.value.code == expected_code
+        capsys.readouterr()
+    run.assert_not_called()

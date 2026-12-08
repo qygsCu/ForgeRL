@@ -2,7 +2,7 @@
 
 独立可安装的 CPU/float32 Transformers 推理插件，入口点为 `forgerl.rollout:huggingface`。
 实现了本地/Hub 权重加载、小 batch 生成、逐 Token 原始策略 logprob 提取及结果合并。
-当前验证以确定性的推理替身为主；没有声称已在真实预训练模型上完成验收。
+已通过确定性替身测试及一次真实预训练小模型 CPU 冒烟；独立前向概率核对尚未完成。
 
 ## 安装与配置
 
@@ -70,7 +70,7 @@ batch_size=1 或 2、max_new_tokens=8，避免一开始保留过大的完整词�
   配置错误、协议错误、未知异常、下载错误和 OOM 同样向上传播；发生这些错误时，
   整次调用不会交付已完成的部分结果。不会把所有异常都标记为可重试失败。
 - 重试仍属于 Runtime；插件内部不重试，不修改采样设置或根据调用要求重新贴版本标签。
-- 单调用方串行使用，没有并发权重切换、流式输出、LoRA/FSDP、GPU 或热更新支持。
+- 单调用方串行使用，支持完整快照的同步加载；并发权重切换、流式输出、LoRA/FSDP、GPU 尚未支持。
 - shutdown 释放持有引用并清空状态；不承诺清除外部引用或强制回收全部内存。
 
 ## 验证
@@ -85,18 +85,69 @@ python -m pytest tests/integration/test_huggingface_scaffold_installed.py -q
 替身测试覆盖分块边界、不同 Prompt 长度、提前 EOS、多个 EOS、PAD/EOS 共用、生成 PAD、
 无 EOS、长度上限、原始 logprob 独立数学参考、协议错误、版本和生命周期及后续块失败；
 还覆盖单请求超时、混合成功/失败、多请求超时的异常传播和 Runtime 仅重试失败项。
-这些测试不证明 HF 实际生成实现、位置处理或真实模型概率已经正确；仍需用预训练小模型
-做加载和批量生成冒烟，再用独立前向计算核对每条有效 Response Token 的 logprob。
+替身测试不证明 HF 实际生成实现、位置处理或真实模型概率已经正确；真实模型冒烟见下节，
+仍需用独立前向计算核对每条有效 Response Token 的 logprob。
 
 验证记录见下方决策记录。替身可验证错误分类和重试数据流，不能证明本地 Transformers
-会自然产生这些暂时异常。未安装 Transformers 或下载模型，未运行真实 HF/GPU 推理。
+会自然产生这些暂时异常。真实 HF CPU 冒烟已完成，GPU 推理未验证。
+
+## 生成、评分与轨迹组装冒烟
+
+在仓库根目录安装两个插件，并运行调用侧脚本：
+
+```bash
+python -m pip install -e "./examples/huggingface_rollout[inference]" -e ./examples/math_reward
+python examples/huggingface_rollout/smoke.py
+```
+
+脚本使用 SmolLM2-135M-Instruct，两个数学问题各采样两次，生成上限为 8 Token、
+batch_size=2。分词使用 return_dict=False；组 ID 和标准答案由调用侧保存。
+生成成功后关闭 Rollout，解码有效 Response（skip_special_tokens=True），按 request_id
+关联参考答案，再通过现有 math_reward 的 strict 模式打分。不额外 strip 或提取数字。
+
+脚本内的私有组装函数将 Prompt 左 Padding、Response 右 Padding，按实际长度构造 mask，
+保留 EOS 和其概率，Padding 的 old_logprobs 为零；sequence_rewards 使用 float32，
+policy_version 直接继承生成报告。TrajectoryBatch 构造时执行现有协议校验。
+没有增加公共 Runtime API，也没有引入训练流程。
+
+回答不等于标准答案时的 reward=0.0 是有效评分，全零奖励也可通过数据链路验收；
+valid=False 则使本次冒烟失败，不补零、不交付部分轨迹。训练侧按组过滤仍未实现。
+
+2026-11-26 离线复用本地缓存完成真实 CPU 冒烟：4 条轨迹、group_ids=[0,0,1,1]，
+prompt_ids.shape=[4,44]、response_ids.shape=[4,8]；四条回答均未严格匹配，奖励均为 0.0。
+环境为 Python 3.11.16、PyTorch 2.14.1、Transformers 5.24.0、huggingface-hub 2.4.0；
+本地缓存 main 对应 revision 为 12fd25f77366fa6b3b4b768ec3050bf629380bac。
+这证明加载、生成、评分和组装路径可运行，不证明奖励质量、训练效果或概率数值正确。
+105 项定向测试通过，含 3 项新增的评分/组装测试，覆盖乱序 ID、不同长度、PAD=EOS、
+有效零奖励和失败评分拒绝；未重跑全量回归。
+
+### 决策：先在冒烟脚本接通 Reward 和 TrajectoryBatch（2026-11-26）
+
+- 要解决的问题：将现有生成结果接入已有评分插件并组装成符合 SDK 契约的轨迹。
+- 当前场景与约束：负责人授权直接接入；固定 CPU 权重、完整采样组、顺序执行，无 Trainer。
+- 最简单替代方案：脚本内直接组装，暂不增加共享 Runtime 接口。
+- 选择方案及理由：使用脚本私有函数，复用 managed_plugin、compute_rewards 和既有 Schema；
+  后续出现第二个实际调用方时再决定提取共享函数。
+- 核心不变量：按 ID 关联、组完整、版本继承、Mask 按长度确定、失败奖励不补零；
+  全部评分有效时才组装，训练侧失败整组过滤保持 Deferred。
+- 验证证据：上述 105 项测试及真实 CPU 离线冒烟；独立前向概率核对待完成。
+- 已知代价和风险：严格匹配及短输出容易得到全零奖励，不代表可产生有用的训练信号；
+  未支持训练接纳、跨批次拆组、GPU 或策略热更新。
+- 何时重新评估：加入 Trainer 或第二个真实轨迹生产入口时。
+- 状态：Experimental。
 
 ## WeightSnapshot
 
-当前配置表达启动来源。WeightSnapshot 描述已发布权重制品的 uri、policy_version、
-format、checksum 和协议版本；不会自动下载或验证文件。当前版本来自调用方声明，未验证
-制品清单，不能伪造 checksum。HF revision 与 RL policy_version 不同，真实验收时应记录
-解析后的 revision，并由系统使用匹配 tokenizer。load_weights/热更新尚未实现。
+启动配置表达初始来源，其 policy_version 是调用方对启动权重的声明。多步 Runtime 会用
+Trainer 实际导出的 v0 替换启动权重，不单凭两个启动标签认定模型一致。
+
+`load_weights(snapshot)` 已实现：只接受本地 full 模型目录，校验 manifest.json 原始字节摘要、
+清单版本、文件集合及每项内容 SHA-256；checksum 是 `sha256:` 加 Manifest 摘要。
+准备新 CPU/float32 模型并完成 decoder-only/generation_config 检查后，才同时切换模型和版本。
+失败保留旧模型与版本，采样配置对象不变。初始化/加载/生成必须由单个调用方串行执行，不提供并发热切换。
+
+实际格式与发布边界见 [ADR-0016](../../docs/adr/0016-serial-runtime-weight-loading.md)。
+HF revision 与 RL policy_version 不同，tokenizer 必须匹配初始模型；发布目录加载后不得改写。
 
 ## 决策记录：真实模型推理按小 batch 执行（2026-11-24）
 

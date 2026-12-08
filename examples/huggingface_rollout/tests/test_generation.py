@@ -1,7 +1,10 @@
 """Deterministic engine double checks batching and sampled-token bookkeeping."""
 
+import hashlib
+import json
 import math
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -14,8 +17,26 @@ from forgerl.sdk import (
     GenerateRequest,
     PluginExecutionError,
     ProtocolViolationError,
+    WeightSnapshot,
     WeightSyncError,
 )
+
+
+def make_snapshot(directory, version):
+    directory.mkdir()
+    raw_weights = b"new model weights"
+    (directory / "weights.bin").write_bytes(raw_weights)
+    raw = json.dumps(
+        {
+            "schema_version": "1.0",
+            "policy_version": version,
+            "files": {"weights.bin": hashlib.sha256(raw_weights).hexdigest()},
+        }
+    ).encode()
+    (directory / "manifest.json").write_bytes(raw)
+    return WeightSnapshot(
+        "1.0", version, "full", str(directory), "sha256:" + hashlib.sha256(raw).hexdigest(), {}
+    )
 
 
 class Model:
@@ -85,6 +106,66 @@ def setup_backend(monkeypatch):
         return backend
 
     return make
+
+
+def test_verified_load_changes_actual_model_then_version(setup_backend, monkeypatch, tmp_path):
+    backend = setup_backend(Model({1: [7, 2]}))
+    old_config = backend._config
+    snapshot = make_snapshot(tmp_path / "v8", 8)
+    calls = []
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(source, **kwargs):
+            calls.append((source, kwargs))
+            assert (Path(source) / "weights.bin").read_bytes() == b"new model weights"
+            model = Model({1: [8, 2]})
+            model.config.is_encoder_decoder = False
+            model.can_generate = lambda: True
+            model.to = lambda device: model
+            return model
+
+    monkeypatch.setattr(sys.modules["transformers"], "AutoModelForCausalLM", Loader, raising=False)
+    backend.load_weights(snapshot)
+    result = backend.generate([GenerateRequest("r", (1,))], expected_policy_version=8)
+    assert result.policy_version == 8 and result.results[0].response_ids == (8, 2)
+    assert backend._config is old_config  # Generation parameters were not rebuilt.
+    assert calls[0][1]["local_files_only"] is True
+    with pytest.raises(WeightSyncError):
+        backend.generate([GenerateRequest("r", (1,))], expected_policy_version=7)
+
+
+@pytest.mark.parametrize("failure", ["hash", "load", "model"])
+def test_failed_reload_preserves_old_actual_model_and_version(
+    setup_backend, monkeypatch, tmp_path, failure
+):
+    backend = setup_backend()
+    old_model = backend._model
+    snapshot = make_snapshot(tmp_path / "v8", 8)
+    calls = []
+    if failure == "hash":
+        (Path(snapshot.uri) / "weights.bin").write_bytes(b"tampered")
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(source, **kwargs):
+            calls.append(source)
+            if failure == "load":
+                raise OSError("load failed")
+            model = Model()
+            model.config.is_encoder_decoder = True
+            model.to = lambda device: model
+            return model
+
+    monkeypatch.setattr(sys.modules["transformers"], "AutoModelForCausalLM", Loader, raising=False)
+    with pytest.raises((WeightSyncError, OSError, ConfigurationError)):
+        backend.load_weights(snapshot)
+    assert backend._model is old_model and backend._policy_version == 7
+    assert len(calls) == (0 if failure == "hash" else 1)
+    assert (
+        backend.generate([GenerateRequest("r", (1,))], expected_policy_version=7).policy_version
+        == 7
+    )
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
